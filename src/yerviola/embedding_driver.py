@@ -27,14 +27,16 @@ class EmbeddingRuntime:
         cmd = [python, "-m", "yerviola.embedding_job"]
         path = str(model_dir.resolve())
         res = run_json_child(cmd, {"probe": True, "model_dir": path, "device": "cpu"}, timeout=60,environment={"CUDA_VISIBLE_DEVICES": "", "HF_HUB_OFFLINE": "1"})
+        if not isinstance(res, dict): raise ValueError("Embedding model probe returned an invalid response")
         revision = res.get("model_revision")
-        if not revision: raise ValueError(f"Embedding model task failed: {result.get('error', 'no fingerprint')}")
+        if not isinstance(revision, str): raise ValueError(f"Embedding model task failed: {res.get('error', 'no fingerprint')}")
+        if len(revision) != 64 or any(character not in "0123456789abcdef" for character in revision): raise ValueError("Embedding model probe returned an invalid revision")
         ready = set()
         if enable_cuda:
             for device in CudaRuntime.visible_devices():
                 try: result = run_json_child(cmd, {"probe": True, "model_dir": path, "device": "cuda","vram_budget": min(vram_cap, max(0, device.free_bytes - reserve_bytes))},timeout=60, environment={"CUDA_VISIBLE_DEVICES": device.uuid, "HF_HUB_OFFLINE": "1"})
                 except (OSError, ValueError, subprocess.SubprocessError): continue
-                if result.get("model_revision") == revision: ready.add(device.uuid)
+                if isinstance(result, dict) and result.get("model_revision") == revision: ready.add(device.uuid)
         return cls(python, model_dir.resolve(), revision, dataset_uri(root),CudaRuntime(python, vram_cap, reserve_bytes, frozenset(ready), runtime="torch"))
 
     def execute(self, assignment: Assignment, workspace: Path, should_cancel: Callable[[], bool] | None,worker_lock: int | None, cache_bytes: int = 0,log_sink: Callable[[bytes], None] | None = None) -> Report:

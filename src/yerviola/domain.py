@@ -27,8 +27,6 @@ CUDA_NUMERICS_CAPABILITY = "cuda_monte_carlo_pi"
 CUDA_EMBEDDING_CAPABILITY = "cuda_embeddings"
 SPARK_NUMERICS_CAPABILITY = "spark_monte_carlo_pi"
 MONTE_CARLO = "monte_carlo_pi"
-BUILTIN_OPERATIONS = {"sum_numbers": Operation(SumNumbers, sum_numbers)}
-OPERATIONS = BUILTIN_OPERATIONS.copy()
 SparkApplicationId = Annotated[str, StringConstraints(pattern=r"^(?:app|local)-[0-9-]+$")]
 ModelRevision = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 
@@ -175,17 +173,25 @@ class JobSpec(Contract):
         for task in self.tasks:
             if task.remote_input is not None: raise ValueError("remote_input is resolved by controller ONLY")
             if task.engine == "databricks":
-                if task.operation != "sum_numbers": raise ValueError("Initial Databricks task contract supports only sum_numbers")
+                if task.operation not in {"sum_numbers", DOCUMENT_SUMMARY}: raise ValueError("Databricks task operation is not supported")
                 if task.estimated_cost_usd is None: raise ValueError("Databricks tasks estimated_cost_usd > 0")
                 if task.resources.gpu_vram_bytes or task.cpu_fallback is not None: raise ValueError("Databricks tasks can't reserve local GPU resources")
             elif task.estimated_cost_usd is not None: raise ValueError("estimated_cost_usd is only valid for Databricks tasks")
             if len(set(task.dependencies)) != len(task.dependencies): raise ValueError(f"Duplicate dependencies for {task.id}")
             if set(task.dependencies).difference(graph): raise ValueError(f"Unknown dependencies for {task.id}")
             expects_cuda = task.engine == "cuda" or task.resources.gpu_vram_bytes > 0
-            if expects_cuda and (task.operation not in {MONTE_CARLO, DOCUMENT_EMBED} or task.engine not in {"auto", "cuda"} or task.resources.gpu_vram_bytes == 0): raise ValueError("CUDA requires a supported op and GPU VRAM > 0")
+            operation = OPERATIONS.get(task.operation)
+            supports_cuda = task.operation in {MONTE_CARLO, DOCUMENT_EMBED} or (operation is not None and operation.cuda_runtime is not None)
+            if expects_cuda and (not supports_cuda or task.engine not in {"auto", "cuda"} or task.resources.gpu_vram_bytes == 0): raise ValueError("CUDA requires a supported op and GPU VRAM > 0")
             if task.cpu_fallback is not None and (not expects_cuda or task.cpu_fallback.gpu_vram_bytes): raise ValueError("CPU fallback requires CUDA request and a CPU resource profile")
             if task.operation in DATASET_OPERATIONS:
-                if task.operation in SPARK_DATASET_OPERATIONS and task.engine not in {"auto", "spark"}: raise ValueError(f"{task.operation} requires Spark")
+                if task.operation in SPARK_DATASET_OPERATIONS and task.engine not in {"auto", "spark"} and not (task.engine == "databricks" and task.operation == DOCUMENT_SUMMARY): raise ValueError(f"{task.operation} requires Spark")
+                if task.engine == "databricks":
+                    parameters = dataset_parameters(task.operation, task.parameters)
+                    if (task.operation != DOCUMENT_SUMMARY or task.output_dataset is None or len(task.inputs) != 1
+                            or not isinstance(task.inputs[0], DatasetRef) or parameters.source is not None
+                            or parameters.output_format != "parquet"):
+                        raise ValueError("Databricks document summary requires one pinned catalog input, a catalog output, and Parquet output")
                 if task.operation == DOCUMENT_EMBED:
                     if task.engine == "spark": raise ValueError("Embedding execution requires native/CUDA worker")
                     if not task.resources.disk_bytes or (task.cpu_fallback and not task.cpu_fallback.disk_bytes): raise ValueError("Embedding profiles must reserve disk capacity")
@@ -239,11 +245,14 @@ class Operation:
     parameters: type[Contract]
     compute: Callable[[Contract], object]
     runtime: str | None = None
+    cuda_runtime: Literal["torch", "cupy"] | None = None
 
 def sum_numbers(parameters: SumNumbers) -> float:
     if parameters.numbers is None: raise ValueError("Column sum requires a Databricks dataset input")
     return math.fsum(parameters.numbers)
 
+BUILTIN_OPERATIONS = {"sum_numbers": Operation(SumNumbers, sum_numbers)}
+OPERATIONS = BUILTIN_OPERATIONS.copy()
 def load_operations() -> None:
     configured = os.environ.get("YERVIOLA_OPERATION_PLUGINS", "")
     registered = BUILTIN_OPERATIONS.copy()
@@ -254,6 +263,7 @@ def load_operations() -> None:
             if (not isinstance(operation, Operation) or not isinstance(operation.parameters, type) or not issubclass(operation.parameters, Contract)): raise ValueError(f"Invalid workload plugin contract for {name!r}")
             if not callable(operation.compute): raise ValueError(f"Invalid workload implementation for {name!r}")
             if operation.runtime is not None and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", operation.runtime): raise ValueError(f"Invalid optional runtime name for {name!r}")
+            if operation.cuda_runtime is not None and operation.runtime != operation.cuda_runtime: raise ValueError(f"CUDA runtime for {name!r} must match its optional runtime")
             registered[name] = operation
     OPERATIONS.clear()
     OPERATIONS.update(registered)
@@ -412,13 +422,18 @@ class ExecutionMetrics(Contract):
     spark_memory_bytes_spilled: int | None = Field(default=None, ge=0)
     spark_disk_bytes_spilled: int | None = Field(default=None, ge=0)
 
+class RemoteDatasetArtifact(Contract):
+    uri: Annotated[str, StringConstraints(min_length=1, max_length=1024)]
+    manifest_sha256: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+
 class Report(Contract):
     fence: int
     value: FiniteFloat | None = None
     output: JsonValue | None = None
     artifact: SparkArtifact | None = None
+    remote_artifact: RemoteDatasetArtifact | None = None
     error: Annotated[str, StringConstraints(min_length=1, max_length=240)] | None = None
-    failure_kind: Literal["transient", "gpu_oom", "gpu_unavailable", "cancelled", "permanent", "capability", "corruption","deadline_exceeded"] | None = None
+    failure_kind: Literal["transient", "gpu_oom", "gpu_unavailable", "worker_lost", "cancelled", "permanent", "capability", "corruption","deadline_exceeded"] | None = None
     application_id: SparkApplicationId | None = None
     execution_metrics: ExecutionMetrics | None = None
     logs: Annotated[str, StringConstraints(max_length=16_384)] | None = None
@@ -426,7 +441,7 @@ class Report(Contract):
     @model_validator(mode="after")
     def one_result(self) -> "Report":
         output_present = "output" in self.model_fields_set
-        if sum(field is not None for field in (self.value, self.artifact, self.error)) + output_present != 1: raise ValueError("Provide exactly one of value, output, artifact or error")
+        if sum(field is not None for field in (self.value, self.artifact, self.remote_artifact, self.error)) + output_present != 1: raise ValueError("Provide exactly one of value, output, artifact, remote_artifact or error")
         if output_present:
             if self.output is None: raise ValueError("Plugin output cannot be null")
             if json_nesting_exceeds(self.output): raise ValueError("Plugin output exceeds the 64 level nesting limit of JSONs")
@@ -440,10 +455,10 @@ class Report(Contract):
 # Job status
 class JobEvent(Contract):
     id: int = Field(gt=0)
-    type: Literal["job.status", "task.status", "attempt.status", "publication.status"]
+    type: Literal["job.status", "task.status", "attempt.status", "publication.status", "remote_run.status"]
     created_at: FiniteFloat = Field(gt=0)
     task_id: Identifier | None = None
-    status: Literal["queued", "running", "retrying", "succeeded", "failed", "cancelled", "publishing", "pending","published", "rejected"]
+    status: Literal["submitting", "queued", "running", "cancelling", "retrying", "succeeded", "failed", "cancelled", "publishing", "pending","published", "rejected"]
     data: dict[str, JsonValue]
 
 # Collection of JobEvents
@@ -462,11 +477,11 @@ class JobEventPage(Contract):
         return self
 
 JobStatus = Literal["queued", "running", "retrying", "succeeded", "failed", "cancelled"]
-TaskStatus = Literal["queued", "running", "succeeded", "failed", "cancelled"]
+TaskStatus = Literal["queued", "running", "publishing", "succeeded", "failed", "cancelled"]
 
 class TaskFailure(Contract):
     error: Annotated[str, StringConstraints(min_length=1, max_length=240)]
-    kind: Literal["transient", "gpu_oom", "gpu_unavailable", "cancelled", "permanent", "capability", "corruption","deadline_exceeded"] | None = None
+    kind: Literal["transient", "gpu_oom", "gpu_unavailable", "worker_lost", "cancelled", "permanent", "capability", "corruption","deadline_exceeded"] | None = None
 
 # Retries and idempotency
 class AttemptTiming(Contract):
@@ -488,6 +503,7 @@ class TaskResult(Contract):
     value: FiniteFloat | None = None
     output: JsonValue | None = None
     attempts: int = Field(ge=0)
+    attempt_id: UUID | None = None
     retry_at: FiniteFloat | None = None
     retry_delay_seconds: FiniteFloat | None = Field(default=None, ge=0)
     decision_id: UUID | None = None
@@ -518,7 +534,7 @@ class AttemptHistoryRecord(Contract):
     p3_shadow: dict[str, JsonValue] | None = None
     timing: AttemptTiming
     metrics: ExecutionMetrics | None = None
-    failure_kind: Literal["transient", "gpu_oom", "gpu_unavailable", "cancelled", "permanent", "capability", "corruption","deadline_exceeded"] | None = None
+    failure_kind: Literal["transient", "gpu_oom", "gpu_unavailable", "worker_lost", "cancelled", "permanent", "capability", "corruption","deadline_exceeded"] | None = None
 
 # Reserve GPU resources
 class GpuReservation(Contract):
