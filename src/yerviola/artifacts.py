@@ -86,8 +86,8 @@ def verify_output(uri: str, expected: str, *, source: str, output_format: str, a
 def operation_for_schema(table_schema: dict) -> str:
     """Get the operation for a provided workload schema"""
     if not isinstance(table_schema, dict): raise ValueError("Spark output requires a schema")
-    if table_schema.get("type") != "struct" or not isinstance(fields, list): raise ValueError("Spark output requires a schema")
     fields = table_schema.get("fields")
+    if table_schema.get("type") != "struct" or not isinstance(fields, list): raise ValueError("Spark output requires a schema")
     cols = []
     for f in fields:
         if not isinstance(f, dict) or not isinstance(f.get("name"), str): raise ValueError("Spark output schema contains invalid col")

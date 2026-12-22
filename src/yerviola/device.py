@@ -6,6 +6,7 @@ import platform
 import selectors
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -279,12 +280,28 @@ def same_card_capabilities(prev: dict, observed: dict) -> bool:
 
 def setup_device(state_dir: Path, workspace: Path, *, refresh: bool = False,llm_command: tuple[str, ...] | None = None) -> dict:
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    state_descriptor = os.open(state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        state_metadata = os.fstat(state_descriptor)
+        if not stat.S_ISDIR(state_metadata.st_mode) or state_metadata.st_uid != os.getuid(): raise DeviceCardError("Device state path must be a real directory owned by the service user")
+        os.fchmod(state_descriptor, 0o700)
+    finally: os.close(state_descriptor)
     card_path = state_dir / "device-card.json"
     fd = os.open(state_dir / "device-card.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    lock_metadata = os.fstat(fd)
+    if not stat.S_ISREG(lock_metadata.st_mode) or lock_metadata.st_uid != os.getuid() or lock_metadata.st_nlink != 1:
+        os.close(fd)
+        raise DeviceCardError("Device Card lock must be a regular single-link file owned by the service user")
+    os.fchmod(fd, 0o600)
     with os.fdopen(fd, "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             fd = os.open(card_path, os.O_RDONLY | os.O_NOFOLLOW)
+            metadata = os.fstat(fd)
+            if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
+                    or metadata.st_nlink != 1 or metadata.st_mode & 0o077):
+                os.close(fd)
+                raise DeviceCardError("Device Card must be a private single-link file owned by the service user")
             with os.fdopen(fd, encoding="utf-8") as stream:
                 contents = stream.read(MAX_RESPONSE_BYTES + 1)
                 if len(contents) > MAX_RESPONSE_BYTES: raise DeviceCardError("DeviceCard exceeds the size limit")

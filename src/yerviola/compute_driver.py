@@ -30,6 +30,20 @@ class CudaRuntime:
             if isinstance(res, dict) and res.get("ready") is True: ready.add(device.uuid)
         return cls(python, vram_cap, reserve_bytes, frozenset(ready))
 
+    @classmethod
+    def probe_torch(cls, python: str, *, vram_cap: int, reserve_bytes: int) -> "CudaRuntime":
+        if vram_cap <= 0 or reserve_bytes < 0: raise ValueError("CUDA capacity and reserve > 0")
+        devices = cls.visible_devices()
+        ready = set()
+        if devices:
+            try: res = run_json_child(_command(python), {"mode": "torch-probe"}, timeout=60,environment={"CUDA_VISIBLE_DEVICES": ",".join(device.uuid for device in devices)})
+            except (OSError, ValueError, subprocess.SubprocessError): res = {}
+            indexes = res.get("ready_devices") if isinstance(res, dict) else None
+            if isinstance(indexes, list):
+                ready_indexes = {index for index in indexes if type(index) is int and 0 <= index < len(devices)}
+                ready.update(device.uuid for index, device in enumerate(devices) if index in ready_indexes)
+        return cls(python, vram_cap, reserve_bytes, frozenset(ready), runtime="torch")
+
     @staticmethod
     def visible_devices() -> list[Accelerator]: return visible_cuda_devices(nvidia_inventory(), os.environ.get("CUDA_VISIBLE_DEVICES"))
 

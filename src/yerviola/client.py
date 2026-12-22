@@ -1,6 +1,7 @@
 """HTTP client used for thr capability operator """
 
 import json
+import math
 import time
 from collections.abc import Iterator
 from urllib.error import HTTPError, URLError
@@ -24,9 +25,15 @@ class Client:
 
     def __init__(self, endpoint: str, token: str, *, timeout: float = 15,max_retries: int = 2, retry_backoff: float = 0.2):
         parsed = urlsplit(endpoint)
+        try: port = parsed.port
+        except ValueError as error: raise ValueError("Endpoint URL has an invalid port") from error
         local = parsed.hostname in {"localhost", "127.0.0.1", "::1"}
         if (not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in {"", "/"} or not (parsed.scheme == "https" or (parsed.scheme == "http" and local))): raise ValueError("Remote endpoints are HTTPS ONLY")
+        if port is not None and port < 1: raise ValueError("Endpoint URL port must be positive")
         if not 32 <= len(token) <= 256 or not token.isascii(): raise ValueError("Invalid administrator token provided")
+        try: valid_timeout = not isinstance(timeout, bool) and isinstance(timeout, (int, float)) and math.isfinite(timeout) and timeout > 0
+        except OverflowError: valid_timeout = False
+        if not valid_timeout: raise ValueError("Request timeout must be a positive finite number")
         if not 0 <= max_retries <= 5 or not 0 <= retry_backoff <= 2: raise ValueError("Configure upto max 5 retries and max 2s of backoff")
         self.origin = endpoint.rstrip("/")
         self.token = token

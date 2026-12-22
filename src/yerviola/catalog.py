@@ -70,7 +70,7 @@ class DatasetRow(Base):
 # SQL table for mjmaingitaining datasets 
 class DatasetVersionRow(Base):
     __tablename__ = "dataset_versions" # SQLAlchemy table name
-    __table_args__ = (UniqueConstraint("dataset", "version"))  # SQLAlchemy unique  constrfaint on dataset and version col
+    __table_args__ = (UniqueConstraint("dataset", "version"),)  # SQLAlchemy unique  constrfaint on dataset and version col
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     dataset: Mapped[str] = mapped_column(ForeignKey("datasets.name"), index=True)
     version: Mapped[int] = mapped_column(Integer)

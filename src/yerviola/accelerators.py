@@ -1,11 +1,11 @@
 """ Read NVIDIA Telemetry """
 import csv
 import math
-import os
 import re
 import shutil
 import subprocess
 from dataclasses import dataclass
+from .supervisor import workload_environment
 
 MIB = 1024**2
 # mig is for a partitioned GPU we need ts for proper scheduling of tasks
@@ -25,8 +25,10 @@ class Accelerator:
 
 def _measurement(value: str, numeric_type, maximum: float):
     try: number = numeric_type(value)
-    except ValueError: return None
-    return number if math.isfinite(number) and 0 <= number <= maximum else None
+    except (ValueError, OverflowError): return None
+    try: finite_number = math.isfinite(number)
+    except OverflowError: finite_number = False
+    return number if finite_number and 0 <= number <= maximum else None
 
 
 def parse_nvidia_smi(output: str) -> list[Accelerator]:
@@ -46,7 +48,7 @@ def parse_nvidia_smi(output: str) -> list[Accelerator]:
 def nvidia_inventory() -> list[Accelerator]:
     binary = shutil.which("nvidia-smi")
     if not binary: return []
-    try: result = subprocess.run([binary, f"--query-gpu={','.join(NVML_COLUMNS)}", "--format=csv,noheader,nounits"],capture_output=True, check=True, timeout=3,env={**os.environ, "LC_ALL": "C"}, text=True, errors="replace")
+    try: result = subprocess.run([binary, f"--query-gpu={','.join(NVML_COLUMNS)}", "--format=csv,noheader,nounits"],capture_output=True, check=True, timeout=3,env=workload_environment({"LC_ALL": "C"}), text=True, errors="replace")
     except (OSError, subprocess.SubprocessError): return []
     return parse_nvidia_smi(result.stdout[:32_768])
 
