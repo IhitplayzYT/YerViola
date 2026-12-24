@@ -37,13 +37,14 @@ def cpu_estimate(samples: int, seed: int, batch_size: int, backend: str, cpus: i
     if backend == "multiprocess" and cpus > 1:
         parts = batches(samples, max(batch_size, (samples + cpus * 4 - 1) // (cpus * 4)))
         with ProcessPoolExecutor(max_workers=min(cpus, samples)) as workers: hits = sum(workers.map(_process_hits, ((start, count, seed) for start, count in parts)))
-    else:
-        numpy = None
-        if backend in {"numpy", "auto"}:
-            try: import numpy
-            except ImportError:
-                if backend == "numpy": raise
-    return 4.0 *  python_hits(0, samples, seed) if numpy is None else sum(array_hits(numpy, start, count, seed) for start, count in batches(samples, batch_size)) / samples
+        return 4.0 * hits / samples
+    numpy = None
+    if backend in {"numpy", "auto"}:
+        try: import numpy
+        except ImportError:
+            if backend == "numpy": raise
+    hits = python_hits(0, samples, seed) if numpy is None else sum(array_hits(numpy, start, count, seed) for start, count in batches(samples, batch_size))
+    return 4.0 * hits / samples
 
 # A batching engine that adapts batch_size based on workload
 def run_adaptive_batches(samples: int, batch_size: int, evaluate: Callable[[int, int], int], *,memory_error: type[Exception] | tuple[type[Exception], ...], recover: Callable[[], None],completed: int = 0, hits: int = 0,checkpoint: Callable[[int, int], None] | None = None) -> int:

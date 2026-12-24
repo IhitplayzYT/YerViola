@@ -4,6 +4,7 @@ import resource
 import signal
 import subprocess
 import sys
+from .supervisor import workload_environment
 
 
 
@@ -27,7 +28,7 @@ def main() -> int:
             except ProcessLookupError: pass
     signal.signal(signal.SIGTERM, stop_child) # Add ctrl+c handler
     pass_fds = (worker_lock,) if worker_lock >= 0 else ()
-    try: child = subprocess.Popen(cmd, pass_fds=pass_fds)
+    try: child = subprocess.Popen(cmd, pass_fds=pass_fds, env=workload_environment())
     except OSError: return 127
     ecode = child.wait()
     if peak_rss_fd is not None:

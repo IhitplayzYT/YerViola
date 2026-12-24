@@ -15,6 +15,7 @@ import time
 import uuid
 from pathlib import Path
 from .accelerators import nvidia_inventory
+from .domain import Card
 from .device_card import CARD_CAPABILITY_NAMES, derive_card_capabilities
 
 SCHEMA_VERSION = 1
@@ -124,7 +125,9 @@ def discover(workspace: Path, *, proc_root=Path("/proc"), sys_root=Path("/sys"))
 
 # YerViola local state storage
 def default_state_dir() -> Path:
-    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "yerviola"
+    state_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    if not state_home.is_absolute(): state_home = Path.home() / ".local/state"
+    return state_home / "yerviola"
 
 
 def configured_llm_command() -> tuple[str, ...]:
@@ -216,6 +219,8 @@ def validate_existing(card: object) -> dict:
     capab = card.get("capabilities")
     # Basically validate that the device supports those capabs or is it a untrusty device card
     if (not isinstance(capab, list) or len(capab) > len(CARD_CAPABILITY_NAMES) or any(not isinstance(item, str) or item not in CARD_CAPABILITY_NAMES for item in capab) or len(set(capab)) != len(capab) or capab != derive_card_capabilities(card["facts"])): raise DeviceCardError("Device Card capabilities not match observed facts")
+    try: Card.model_validate(card)
+    except (ValueError, RecursionError) as exc: raise DeviceCardError("Invalid device card contract") from exc
     return card
 
 def build_card(device_id: str, facts: dict, llm_command: tuple[str, ...] = ()) -> dict:
@@ -272,10 +277,10 @@ def same_card_capabilities(prev: dict, observed: dict) -> bool:
     for facts in (old, new):
         facts.pop("available_ram_bytes", None)
         facts.pop("available_swap_bytes", None)
-        workspace = dict(facts.get("workspace", {}))
-        workspace.pop("available_bytes", None)
-        workspace.pop("available_inodes", None)
-        facts["workspace"] = workspace
+        workspace = facts.get("workspace")
+        if isinstance(workspace, dict):
+            workspace.pop("available_bytes", None)
+            workspace.pop("available_inodes", None)
     return old == new
 
 def setup_device(state_dir: Path, workspace: Path, *, refresh: bool = False,llm_command: tuple[str, ...] | None = None) -> dict:
@@ -313,5 +318,6 @@ def setup_device(state_dir: Path, workspace: Path, *, refresh: bool = False,llm_
         if existing and not refresh and same_card_capabilities(existing["facts"], facts): return existing
         id = existing["device_id"] if existing else str(uuid.uuid4())
         card = build_card(id, facts, llm_command if llm_command is not None else configured_llm_command())
+        Card.model_validate(card)
         write_card(card_path, card)
         return card

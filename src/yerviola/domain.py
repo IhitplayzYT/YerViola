@@ -29,6 +29,7 @@ SPARK_NUMERICS_CAPABILITY = "spark_monte_carlo_pi"
 MONTE_CARLO = "monte_carlo_pi"
 SparkApplicationId = Annotated[str, StringConstraints(pattern=r"^(?:app|local)-[0-9-]+$")]
 ModelRevision = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+MAX_DEVICE_CARD_BYTES = 64_000
 
 # Reject highly nested jsons
 def json_nesting_exceeds(value: JsonValue, limit: int = 64) -> bool:
@@ -301,6 +302,11 @@ class Card(Contract):
         if not isinstance(operating_system, dict) or operating_system.get("family") != "linux": raise ValueError("A Linux device card is required")
         if len(set(self.capabilities)) != len(self.capabilities): raise ValueError("DeviceCard capabilities must be unique")
         if self.capabilities != derive_card_capabilities(self.facts): raise ValueError("Device Card capabilities must match observed facts")
+        if self.profile.keys() != {"description", "tags"}: raise ValueError("Device Card profile must contain only description and tags")
+        description, tags = self.profile["description"], self.profile["tags"]
+        if not isinstance(description, str) or len(description) > 240 or not description.isprintable(): raise ValueError("Device Card description is invalid")
+        if not isinstance(tags, list) or len(tags) > 8 or any(not isinstance(tag, str) or len(tag) > 32 or not tag.isprintable() for tag in tags): raise ValueError("Device Card tags are invalid")
+        if len(self.model_dump_json().encode("utf-8")) > MAX_DEVICE_CARD_BYTES: raise ValueError("Device Card exceeds its 64 KB limit")
         return self
 
 class Node(Contract):
@@ -516,6 +522,7 @@ class TaskResult(Contract):
     publication: PublicationResult | None = None
     dataset_version: dict[str, JsonValue] | None = None
     artifact: SparkArtifact | None = None
+    remote_artifact: RemoteDatasetArtifact | None = None
 
 class JobDetail(Contract):
     job_id: UUID
